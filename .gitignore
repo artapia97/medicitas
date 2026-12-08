@@ -23,3 +23,8 @@ env/
 # Sistema
 Thumbs.db
 .DS_Store
+
+# Pruebas
+reports/
+.coverage
+.coverage.*
