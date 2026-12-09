@@ -249,10 +249,13 @@ def test_update_to_existing_license_returns_409(
     r = _update(client, auth_headers, d2, license_number="LIC-A")
     assert r.status_code == 409, r.text
     assert "detail" in r.json()
-    # d1 keeps the license.
-    assert client.get(
-        "/api/doctors", headers=auth_headers,
-    ).status_code == 200
+
+    # Neither doctor's license changed: d1 keeps LIC-A, d2 keeps LIC-B.
+    r_list = client.get("/api/doctors", headers=auth_headers)
+    assert r_list.status_code == 200
+    by_id = {d["id"]: d for d in r_list.json()}
+    assert by_id[d1["id"]]["license_number"] == "LIC-A"
+    assert by_id[d2["id"]]["license_number"] == "LIC-B"
 
 
 def test_update_missing_is_active_returns_422(
