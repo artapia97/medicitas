@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.database import SessionLocal
 from app.models import Appointment
+from app.services import appointments as appointments_service
 
 TEST_TODAY = date(2026, 1, 7)       # Wednesday (frozen "today")
 TEST_YESTERDAY = date(2026, 1, 6)   # Tuesday
@@ -364,6 +365,71 @@ def test_db_partial_index_allows_cancelled_row_in_busy_slot(
             )
         )
         s.commit()
+
+
+# ---------------------------------------------------------------------------
+# Service-level safety net: even if the two pre-checks in
+# `create_appointment` miss a conflict (race condition, future refactor,
+# hand-crafted request), the partial unique index in SQLite still fires.
+# The `except IntegrityError` block in the service must convert that into
+# a clean 409 and roll back. See RF-07: "dos registros simultáneos no
+# puedan ocupar el mismo turno".
+#
+# The two pre-checks are monkeypatched to no-ops so the service reaches
+# `db.commit()`. The conflicting row is inserted directly via SQL so the
+# request body itself is completely valid.
+# ---------------------------------------------------------------------------
+def test_service_integrity_error_surfaces_as_409(
+    client, auth_headers, monkeypatch,
+    make_doctor, make_patient, make_appointment,
+):
+    doctor = make_doctor()
+    p_blocking = make_patient()
+    p_new = make_patient()
+    target_date = TEST_TOMORROW
+    target_time = time(9, 0)
+
+    with SessionLocal() as s:
+        s.execute(
+            insert(Appointment).values(
+                patient_id=p_blocking["id"],
+                doctor_id=doctor["id"],
+                date=target_date,
+                start_time=target_time,
+                end_time=time(9, 30),
+                reason="Bloqueante",
+                status="SCHEDULED",
+                created_at=datetime(2026, 1, 7, 10, 15),
+            )
+        )
+        s.commit()
+
+    # Bypass the pre-checks so `create_appointment` reaches `db.commit()`.
+    monkeypatch.setattr(
+        appointments_service, "_check_doctor_conflict", lambda *a, **k: None,
+    )
+    monkeypatch.setattr(
+        appointments_service, "_check_patient_conflict", lambda *a, **k: None,
+    )
+
+    r = make_appointment(
+        patient_id=p_new["id"], doctor_id=doctor["id"],
+        date=target_date, start_time="09:00",
+    )
+    assert r.status_code == 409, r.text
+    assert "detail" in r.json()
+
+    # The rollback left only the row we inserted directly, not the API one.
+    r_list = client.get(
+        "/api/appointments",
+        params={"date": target_date.isoformat()},
+        headers=auth_headers,
+    )
+    assert r_list.status_code == 200
+    matching = [
+        a for a in r_list.json() if a["start_time"].startswith("09:00")
+    ]
+    assert len(matching) == 1, matching
 
 
 # ===========================================================================
