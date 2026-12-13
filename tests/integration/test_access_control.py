@@ -90,22 +90,28 @@ def test_admin_write_endpoints_require_auth(client, method, path, payload):
 
 
 # ---------------------------------------------------------------------------
-# Malformed headers
+# Malformed headers. The detail is the app's own message (produced by
+# `get_current_admin_id`), not a generic "Not authenticated". Verifying
+# the exact text pins the app's behavior and closes the mutation
+# `HTTPBearer(auto_error=False) -> True`, which would otherwise be
+# indistinguishable from the client when FastAPI returns 401 for both paths.
 # ---------------------------------------------------------------------------
 def test_missing_authorization_header_returns_401(client):
     r = client.get("/api/doctors")
     assert r.status_code == 401
-    assert "detail" in r.json()
+    assert r.json()["detail"] == "Token de autenticación ausente."
 
 
-def test_wrong_scheme_returns_401(client):
-    r = client.get("/api/doctors", headers={"Authorization": "NotBearer abc"})
+@pytest.mark.parametrize("header_value", [
+    "NotBearer abc",   # scheme lexicographically > "bearer"
+    "Basic abc",       # scheme lexicographically < "bearer"
+    "Bearer ",         # empty token
+    "Bearer",          # no token at all
+])
+def test_wrong_scheme_or_missing_token_returns_401(client, header_value):
+    r = client.get("/api/doctors", headers={"Authorization": header_value})
     assert r.status_code == 401
-
-
-def test_empty_bearer_token_returns_401(client):
-    r = client.get("/api/doctors", headers={"Authorization": "Bearer "})
-    assert r.status_code == 401
+    assert r.json()["detail"] == "Token de autenticación ausente."
 
 
 # ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 """Unit tests for app.security.
 
-Covers password hashing (bcrypt), JWT creation, and the private
-`_is_internal` network check. `get_current_admin_id` and
+Covers password hashing (bcrypt), JWT creation, `_parse_networks` and
+the private `_is_internal` network check. `get_current_admin_id` and
 `require_internal_network` depend on FastAPI Request/HTTPAuthorization
 objects and are covered in integration tests (test_access_control.py and
 test_public_schedule.py respectively).
@@ -12,6 +12,7 @@ JWT `iat`/`exp` deterministic and independent of the real system clock.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from ipaddress import ip_network
 
 import jwt
 import pytest
@@ -20,6 +21,7 @@ from app.config import settings
 from app.security import (
     ALGORITHM,
     _is_internal,
+    _parse_networks,
     create_access_token,
     hash_password,
     verify_password,
@@ -144,6 +146,40 @@ def test_create_access_token_exp_is_in_future():
     assert payload["exp"] > now
     # And no more than expiration + a small epsilon ahead of `now`.
     assert payload["exp"] <= now + settings.jwt_expiration_minutes * 60 + 5
+
+
+# ===========================================================================
+# _parse_networks (RNF-02: "redes configuradas como internas")
+#
+# `strict=False` is what lets an operator write `10.0.0.1/8` in the
+# `INTERNAL_NETWORKS` env var (with host bits set) and have it normalized
+# to `10.0.0.0/8`. `strict=True` would raise `ValueError`. This is the
+# behavior the app relies on to parse the setting without crashing on a
+# plausible operator typo.
+# ===========================================================================
+def test_parse_networks_accepts_canonical_cidr():
+    networks = _parse_networks(["10.0.0.0/8"])
+    assert len(networks) == 1
+    assert networks[0] == ip_network("10.0.0.0/8")
+
+
+def test_parse_networks_normalizes_host_bits():
+    """A network with host bits set must be accepted and normalized.
+
+    With `strict=True`, `ip_network("10.0.0.1/8", strict=True)` raises
+    `ValueError: 10.0.0.1/8 has host bits set`. `strict=False` normalizes
+    it to `10.0.0.0/8`. This test pins that behavior.
+    """
+    networks = _parse_networks(["10.0.0.1/8"])
+    assert len(networks) == 1
+    assert networks[0] == ip_network("10.0.0.0/8")
+
+
+def test_parse_networks_mixed_canonical_and_host_bits():
+    networks = _parse_networks(["192.168.5.5/16", "172.16.0.0/12"])
+    assert len(networks) == 2
+    assert networks[0] == ip_network("192.168.0.0/16")
+    assert networks[1] == ip_network("172.16.0.0/12")
 
 
 # ===========================================================================
