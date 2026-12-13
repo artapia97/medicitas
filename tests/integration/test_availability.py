@@ -13,6 +13,7 @@ import pytest
 TEST_TODAY = date(2026, 1, 7)       # Wednesday (frozen "today")
 TEST_YESTERDAY = date(2026, 1, 6)   # Tuesday
 TEST_TOMORROW = date(2026, 1, 8)    # Thursday
+TEST_DAY_AFTER = date(2026, 1, 9)   # Friday
 TEST_SUNDAY = date(2026, 1, 11)     # Sunday
 
 EXPECTED_START_TIMES = [
@@ -22,18 +23,10 @@ EXPECTED_START_TIMES = [
     time(16, 30),
 ]
 
-# At the frozen anchor 10:15, these slots have start_time <= now.
 TODAY_PAST_START_TIMES = {
     time(8, 0), time(8, 30), time(9, 0), time(9, 30), time(10, 0),
 }
 
-# Guayaquil is UTC-5 (no DST), so 10:30 local = 15:30 UTC, 10:45 local = 15:45 UTC.
-#
-# IMPORTANT: never move the frozen clock BACKWARD after `auth_headers` has
-# been resolved. PyJWT (>= 2.10) rejects tokens whose `iat` claim is in the
-# future, and moving back from the 10:15 anchor to 10:00 makes the already
-# issued token "issued in the future", triggering a 401. Move forward to
-# the next slot boundary instead.
 UTC_1030_GUAYAQUIL = datetime(2026, 1, 7, 15, 30, tzinfo=timezone.utc)
 UTC_1045_GUAYAQUIL = datetime(2026, 1, 7, 15, 45, tzinfo=timezone.utc)
 
@@ -141,11 +134,13 @@ def test_availability_slot_starting_now_is_unavailable(
 ):
     """A slot whose start_time is exactly `now` counts as elapsed (RF-06).
 
-    We jump forward to the 10:30 boundary (not back to 10:00) so the token
-    issued at the 10:15 anchor keeps its `iat` in the past; see the module
-    comment above for the PyJWT `iat`-in-the-future caveat.
+    The outer fixture uses tick=True (see conftest.py) so wall clock moves
+    forward between fixture setup and the request; that makes
+    `start <= now` and `start < now` indistinguishable for the boundary
+    slot. `move_to(..., tick=False)` pins the clock to exactly 10:30:00.000
+    for this test, so the mutation `<=` → `<` becomes observable.
     """
-    frozen_time.move_to(UTC_1030_GUAYAQUIL)  # 10:30 Guayaquil
+    frozen_time.move_to(UTC_1030_GUAYAQUIL, tick=False)
 
     doctor = make_doctor()
     r = _get_availability(client, auth_headers, doctor["id"], TEST_TODAY)
@@ -281,6 +276,107 @@ def test_availability_past_scheduled_appointment_still_shows_busy(
     assert slot["available"] is False
     assert slot["appointment_id"] == appt_id
     assert slot["status"] == "SCHEDULED"
+
+
+# ---------------------------------------------------------------------------
+# Per-doctor and per-date isolation. These protect against a bug where the
+# query filter for `doctor_id` or `date` "leaks" (for example using `<=`
+# or `is not` instead of `==`): another doctor's or another date's
+# appointments must not appear as occupied slots.
+# ---------------------------------------------------------------------------
+def test_availability_isolates_appointments_by_doctor(
+    client, auth_headers, make_doctor, make_patient, make_appointment,
+):
+    """RF-06: availability is per-doctor; another doctor's slot does not leak.
+
+    Doctor A has an appointment at 09:00 and Doctor B at 10:00 on the same
+    day. Querying A must show 09:00 busy and 10:00 free; querying B must
+    show 09:00 free and 10:00 busy. A leaking `doctor_id` filter (e.g.
+    `<=`, `>=`, `is not`) would cross-contaminate the two schedules.
+    """
+    doctor_a = make_doctor(first_name="DocA")
+    doctor_b = make_doctor(first_name="DocB")
+    patient_a = make_patient()
+    patient_b = make_patient()
+
+    r_a = make_appointment(
+        patient_id=patient_a["id"], doctor_id=doctor_a["id"],
+        date=TEST_TOMORROW, start_time="09:00",
+    )
+    assert r_a.status_code == 201, r_a.text
+    appt_a_id = r_a.json()["id"]
+
+    r_b = make_appointment(
+        patient_id=patient_b["id"], doctor_id=doctor_b["id"],
+        date=TEST_TOMORROW, start_time="10:00",
+    )
+    assert r_b.status_code == 201, r_b.text
+    appt_b_id = r_b.json()["id"]
+
+    # Doctor A: 09:00 busy (A's), 10:00 free.
+    resp_a = _get_availability(client, auth_headers, doctor_a["id"], TEST_TOMORROW)
+    assert resp_a.status_code == 200
+    slots_a = _slots_by_start(resp_a.json())
+    assert slots_a[time(9, 0)]["available"] is False
+    assert slots_a[time(9, 0)]["appointment_id"] == appt_a_id
+    assert slots_a[time(10, 0)]["available"] is True
+    assert slots_a[time(10, 0)]["appointment_id"] is None
+
+    # Doctor B: 09:00 free, 10:00 busy (B's).
+    resp_b = _get_availability(client, auth_headers, doctor_b["id"], TEST_TOMORROW)
+    assert resp_b.status_code == 200
+    slots_b = _slots_by_start(resp_b.json())
+    assert slots_b[time(9, 0)]["available"] is True
+    assert slots_b[time(9, 0)]["appointment_id"] is None
+    assert slots_b[time(10, 0)]["available"] is False
+    assert slots_b[time(10, 0)]["appointment_id"] == appt_b_id
+
+
+def test_availability_isolates_appointments_by_date(
+    client, auth_headers, make_doctor, make_patient, make_appointment,
+):
+    """RF-06: availability is per-date; another date's slot does not leak.
+
+    One doctor with 09:00 on Thursday and 10:00 on Friday. Querying Thursday
+    must show 09:00 busy and 10:00 free; querying Friday must show 09:00
+    free and 10:00 busy. A leaking `date` filter (e.g. `<=`, `>=`,
+    `is not`) would cross-contaminate the two days.
+    """
+    doctor = make_doctor()
+    patient_x = make_patient()
+    patient_y = make_patient()
+
+    r_x = make_appointment(
+        patient_id=patient_x["id"], doctor_id=doctor["id"],
+        date=TEST_TOMORROW, start_time="09:00",
+    )
+    assert r_x.status_code == 201, r_x.text
+    appt_x_id = r_x.json()["id"]
+
+    r_y = make_appointment(
+        patient_id=patient_y["id"], doctor_id=doctor["id"],
+        date=TEST_DAY_AFTER, start_time="10:00",
+    )
+    assert r_y.status_code == 201, r_y.text
+    appt_y_id = r_y.json()["id"]
+
+    # Thursday: 09:00 busy (X's), 10:00 free.
+    resp_x = _get_availability(client, auth_headers, doctor["id"], TEST_TOMORROW)
+    assert resp_x.status_code == 200
+    slots_x = _slots_by_start(resp_x.json())
+    assert slots_x[time(9, 0)]["available"] is False
+    assert slots_x[time(9, 0)]["appointment_id"] == appt_x_id
+    assert slots_x[time(10, 0)]["available"] is True
+    assert slots_x[time(10, 0)]["appointment_id"] is None
+
+    # Friday: 09:00 free, 10:00 busy (Y's).
+    resp_y = _get_availability(client, auth_headers, doctor["id"], TEST_DAY_AFTER)
+    assert resp_y.status_code == 200
+    slots_y = _slots_by_start(resp_y.json())
+    assert slots_y[time(9, 0)]["available"] is True
+    assert slots_y[time(9, 0)]["appointment_id"] is None
+    assert slots_y[time(10, 0)]["available"] is False
+    assert slots_y[time(10, 0)]["appointment_id"] == appt_y_id
 
 
 # ---------------------------------------------------------------------------

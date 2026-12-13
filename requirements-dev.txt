@@ -9,3 +9,5 @@ pytest-html==4.1.1
 time-machine==2.19.0
 pytest-playwright==0.7.0
 playwright==1.55.0
+
+cosmic-ray==8.9.0

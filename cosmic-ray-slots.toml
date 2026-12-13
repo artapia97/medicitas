@@ -1,0 +1,7 @@
+[cosmic-ray]
+module-path = "./app/services/slots.py"
+timeout = 30.0
+test-command = "C:/Users/artapia/Documents/GCADSIA/medicitas/.venv/Scripts/python.exe -m pytest tests/unit/test_slots.py tests/integration/test_availability.py -x -q -o addopts= -p no:cacheprovider"
+
+[cosmic-ray.distributor]
+name = "local"
